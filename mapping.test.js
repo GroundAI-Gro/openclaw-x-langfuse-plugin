@@ -2,6 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   compact,
+  parseAgentIdentity,
+  traceTags,
+  setTraceTags,
+  runAttributes,
   classifyToolType,
   usageDetails,
   generationAttributes,
@@ -206,4 +210,94 @@ test("trajectoryPath builds <stateDir>/agents/<agentId>/sessions/<id>.trajectory
     trajectoryPath("/state", undefined, "abc"),
     "/state/agents/main/sessions/abc.trajectory.jsonl",
   );
+});
+
+test("parseAgentIdentity: product-<wsid>-<role> splits workspace + role (hyphenated role kept)", () => {
+  assert.deepEqual(parseAgentIdentity({ agentId: "product-69fdfc1cec019d2ac746dbd3-search" }), {
+    agentId: "product-69fdfc1cec019d2ac746dbd3-search",
+    workspaceId: "69fdfc1cec019d2ac746dbd3",
+    agentRole: "search",
+  });
+  assert.deepEqual(parseAgentIdentity({ agentId: "product-6a03df1ac4098e3e70616cb5-salesbugle-agent" }), {
+    agentId: "product-6a03df1ac4098e3e70616cb5-salesbugle-agent",
+    workspaceId: "6a03df1ac4098e3e70616cb5",
+    agentRole: "salesbugle-agent",
+  });
+});
+
+test("parseAgentIdentity: bare system agent has no workspace, name is its own role", () => {
+  assert.deepEqual(parseAgentIdentity({ agentId: "main" }), {
+    agentId: "main",
+    workspaceId: undefined,
+    agentRole: "main",
+  });
+});
+
+test("parseAgentIdentity: falls back to the agentId embedded in sessionKey", () => {
+  assert.deepEqual(
+    parseAgentIdentity({ sessionKey: "agent:product-6a015df8125dd3f8d11bedae-full:main:web" }),
+    {
+      agentId: "product-6a015df8125dd3f8d11bedae-full",
+      workspaceId: "6a015df8125dd3f8d11bedae",
+      agentRole: "full",
+    },
+  );
+});
+
+test("parseAgentIdentity: missing/malformed agentId yields null (trace stays untagged), never throws", () => {
+  assert.equal(parseAgentIdentity({}), null);
+  assert.equal(parseAgentIdentity(undefined), null);
+  assert.equal(parseAgentIdentity({ agentId: 123 }), null);
+  assert.equal(parseAgentIdentity({ agentId: "" }), null);
+  assert.equal(parseAgentIdentity({ sessionKey: "not-an-agent-key" }), null);
+});
+
+test("traceTags: heartbeat event derives kind + category + ws (kind NOT hardcoded)", () => {
+  assert.deepEqual(
+    traceTags({ agentId: "product-6a03df1ac4098e3e70616cb5-search", trigger: "heartbeat", channel: "heartbeat" }),
+    ["kind:heartbeat", "category:search", "ws:6a03df1ac4098e3e70616cb5"],
+  );
+});
+
+test("traceTags: a non-heartbeat run is labelled by its own trigger, not heartbeat", () => {
+  assert.deepEqual(
+    traceTags({ agentId: "product-6a03df1ac4098e3e70616cb5-full", trigger: "web", channel: "webchat" }),
+    ["kind:web", "category:full", "ws:6a03df1ac4098e3e70616cb5"],
+  );
+});
+
+test("traceTags: kind falls back to channel when trigger absent", () => {
+  assert.deepEqual(traceTags({ agentId: "main", channel: "main" }), ["kind:main", "category:main"]);
+});
+
+test("traceTags: malformed/empty event does not throw and yields no bogus tags", () => {
+  assert.deepEqual(traceTags({}), []);
+  assert.deepEqual(traceTags({ agentId: 123 }), []);
+});
+
+test("setTraceTags: passes the raw string array to the span (no JSON.stringify), no-op on empty", () => {
+  let captured;
+  const obs = { otelSpan: { setAttribute: (k, v) => { captured = [k, v]; } } };
+  setTraceTags(obs, ["kind:heartbeat", "category:search", "ws:abc"]);
+  assert.deepEqual(captured, ["langfuse.trace.tags", ["kind:heartbeat", "category:search", "ws:abc"]]);
+  captured = undefined;
+  setTraceTags(obs, []);
+  assert.equal(captured, undefined);
+  // never throws when there is no usable span
+  assert.doesNotThrow(() => setTraceTags(undefined, ["x"]));
+  assert.doesNotThrow(() => setTraceTags({}, ["x"]));
+});
+
+test("runAttributes: adds workspaceId/agentId/agentRole for a product agent, omits for bare/none", () => {
+  const a = runAttributes({ agentId: "product-6a05234cc4098e3e70616d0d-analyst", runId: "r1", trigger: "heartbeat" });
+  assert.equal(a.metadata.workspaceId, "6a05234cc4098e3e70616d0d");
+  assert.equal(a.metadata.agentId, "product-6a05234cc4098e3e70616d0d-analyst");
+  assert.equal(a.metadata.agentRole, "analyst");
+  assert.equal(a.metadata.runId, "r1");
+  const b = runAttributes({ agentId: "main", runId: "r2" });
+  assert.equal(b.metadata.workspaceId, undefined);
+  assert.equal(b.metadata.agentRole, "main");
+  const c = runAttributes({ runId: "r3" });
+  assert.equal(c.metadata.agentId, undefined);
+  assert.equal(c.metadata.runId, "r3");
 });

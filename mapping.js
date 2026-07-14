@@ -31,6 +31,69 @@ export function setTraceFields(obs, name, sessionId) {
   }
 }
 
+// Langfuse OTel trace-tags attribute. Tags are a trace-level string array; we
+// set it straight on the root span (same pattern as setTraceFields) because the
+// SDK's tag propagation needs a global OTel context manager we don't register.
+export const TRACE_TAGS = "langfuse.trace.tags";
+
+// Product agents are named `product-<24hex workspaceId>-<role>`; the role may
+// contain hyphens (e.g. `salesbugle-agent`) so it is captured greedily. Anything
+// else (bare system names like `main`/`avepoint`, or a bare id) carries no
+// embedded workspace and is treated as its own category.
+const PRODUCT_AGENT_RE = /^product-([0-9a-f]{24})-(.+)$/;
+
+/** Pull the agentId out of a sessionKey shaped `agent:<agentId>:<lane>:<channel>`. */
+function agentIdFromSessionKey(sessionKey) {
+  if (typeof sessionKey !== "string") return undefined;
+  const parts = sessionKey.split(":");
+  return parts[0] === "agent" && parts[1] ? parts[1] : undefined;
+}
+
+/**
+ * Best-effort identity of the agent behind an event, parsed from `agentId`
+ * (falling back to the agentId embedded in `sessionKey`). Returns null when no
+ * usable agentId is present, so callers emit the trace untagged rather than
+ * guess. Pure and never throws.
+ */
+export function parseAgentIdentity(evt) {
+  const agentId = evt?.agentId ?? agentIdFromSessionKey(evt?.sessionKey);
+  if (typeof agentId !== "string" || agentId.length === 0) return null;
+  const m = PRODUCT_AGENT_RE.exec(agentId);
+  if (m) return { agentId, workspaceId: m[1], agentRole: m[2] };
+  // System/bare agent: no embedded workspace; the name is its own category.
+  return { agentId, workspaceId: undefined, agentRole: agentId };
+}
+
+/**
+ * Langfuse tags for a trace, derived from the event. `kind:<trigger>` is DERIVED
+ * from the event's trigger/channel (heartbeat|web|main|...), never hardcoded, so
+ * real agent runs aren't mislabeled as heartbeats. `category:<role>` and
+ * `ws:<workspaceId>` come from the parsed agent identity. Missing pieces are
+ * simply omitted; returns [] when nothing is derivable.
+ */
+export function traceTags(evt, identity = parseAgentIdentity(evt)) {
+  const tags = [];
+  const kind =
+    (typeof evt?.trigger === "string" && evt.trigger) ||
+    (typeof evt?.channel === "string" && evt.channel) ||
+    undefined;
+  if (kind) tags.push(`kind:${kind}`);
+  if (identity?.agentRole) tags.push(`category:${identity.agentRole}`);
+  if (identity?.workspaceId) tags.push(`ws:${identity.workspaceId}`);
+  return tags;
+}
+
+/**
+ * Set trace-level tags on an observation's root OTel span (best-effort). Passes
+ * the string array straight through — OTel promotes it to the trace's tags. No-op
+ * on an empty list or a span that can't take attributes.
+ */
+export function setTraceTags(obs, tags) {
+  const span = obs?.otelSpan;
+  if (!span || typeof span.setAttribute !== "function") return;
+  if (Array.isArray(tags) && tags.length > 0) span.setAttribute(TRACE_TAGS, tags);
+}
+
 // Tool names whose work is retrieval/search — these become Langfuse `retriever`
 // observations so RAG steps render distinctly from ordinary tool calls. Matched
 // case-insensitively as a substring of the tool name.
@@ -95,6 +158,7 @@ export function toolAttributes(evt) {
 
 /** Attributes for the per-run root observation. */
 export function runAttributes(evt) {
+  const identity = parseAgentIdentity(evt);
   return compact({
     metadata: compact({
       runId: evt.runId,
@@ -102,6 +166,9 @@ export function runAttributes(evt) {
       model: evt.model,
       trigger: evt.trigger,
       channel: evt.channel,
+      workspaceId: identity?.workspaceId,
+      agentId: identity?.agentId,
+      agentRole: identity?.agentRole,
     }),
   });
 }
