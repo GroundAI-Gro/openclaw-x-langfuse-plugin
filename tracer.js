@@ -39,6 +39,8 @@
 import {
   compact,
   setTraceFields,
+  setTraceTags,
+  traceTags,
   classifyToolType,
   usageDetails,
   toDate,
@@ -149,6 +151,14 @@ export function createTraceEngine(tracing, opts = {}) {
       compact({ asType: "agent", startTime: toDate(evt.ts) }),
     );
     setTraceFields(obs, name, sessionOf(evt));
+    // Additive, best-effort trace categorization (tags: kind/category/ws).
+    // Scoped try/catch: an unexpected agentId/sessionKey shape must leave the
+    // trace UNTAGGED, never drop the span.
+    try {
+      setTraceTags(obs, traceTags(evt));
+    } catch {
+      /* emit untagged on any parse/attribute failure */
+    }
     const entry = {
       obs,
       kind: "root",
